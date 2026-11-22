@@ -17,7 +17,7 @@ interrupt. This branch adds a separate, opt-in controller polling fallback.
 
 ## Source and dependency baseline
 
-- VoodooI2C: `6be653a2d2234ac1f7464ebf12716314975c3920`
+- VoodooI2C: `927797d4fcf5aaf2f4ccddd3daafd93f53d3adbf`
 - MacKernelSDK: `3f750085caa17ec3a7880f11c11bf4f48cd6a164`
 - VoodooInput SDK: release `1.1.6`
 
@@ -52,7 +52,7 @@ Expected archives are written below `build/Build/Products/Debug` and
 
 ### Verified build
 
-Both configurations were built successfully on 2026-11-21 with Xcode 26.6
+Both configurations were built successfully on 2026-11-22 with Xcode 26.6
 (`17F113`) and the macOS 26.5 SDK. The resulting core binaries are x86_64
 Mach-O kext bundles. The archives passed `unzip -t`, and both copies of the
 core kext contain the embedded VoodooGPIO, VoodooI2CServices, and VoodooInput
@@ -61,10 +61,10 @@ plugins.
 SHA-256 checksums for this build:
 
 ```text
-6cfca96f882f4afa19e49ca8f9d52c55794fb8cd39e2c4bc7f46e168fd18638b  Debug/VoodooI2C.kext/Contents/MacOS/VoodooI2C
-c93f6bbe6d933f6580a7e8fa825bc94252c004e3d1554d699f7c786a60ab84c6  Debug/VoodooI2C-2.9.1-DEBUG.zip
-90f0f64ea4253766d21d58137eee6c658d89e77723ab57a3a098833e90491437  Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
-2d6f63b975861ba47ca02cf242f5de088158f5e02fb8fe5ab183beaa6e066dbe  Release/VoodooI2C-2.9.1-RELEASE.zip
+9d5c30c967a9f787e15c60ebf0100c9558bc7b92d4861df8fc1594e79ec5722f  Debug/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+74b02107f463b5acd0d0db1f58b51af49d2a081188cd1b267a269ba8919a488e  Debug/VoodooI2C-2.9.1-DEBUG.zip
+8465e49521f942f2db147c61e9057e2c970d33f910500f371e5bf7fbf3d7e67c  Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+caaa97b00d63b7c8177aa8c56908350864aae182e91286d538fe6c103aadda37  Release/VoodooI2C-2.9.1-RELEASE.zip
 ```
 
 The Release core's undefined-symbol set is identical to a clean build of the
@@ -109,3 +109,38 @@ enable/status, raw interrupt status, abort source, and TX/RX FIFO levels.
 
 Do not combine the first controller-polling boot with GPU, wireless, ACPI IRQ,
 or other EFI experiments.
+
+## Validated result
+
+The per-controller fallback was validated on the GU603ZM on 2026-11-22 with
+VoodooI2C 2.9.1 and VoodooInput 1.1.6. Only I2C1 had the
+`controller-polling` device property; global controller polling was not used.
+The existing `-vi2c-force-polling` device-level fallback remained enabled.
+The hardware test used a Release core with SHA-256
+`90f0f64ea4253766d21d58137eee6c658d89e77723ab57a3a098833e90491437`.
+The branch was subsequently rebased onto upstream `927797d`; `git range-diff`
+confirmed that the controller-polling source change was unchanged, and both
+configurations were rebuilt with the checksums above.
+
+The complete runtime chain attached successfully:
+
+```text
+I2C1 (8086:51E9)
+└─ VoodooI2CPCIController
+   └─ VoodooI2CControllerNub
+      └─ VoodooI2CControllerDriver
+         └─ ETPD / VoodooI2CDeviceNub
+            └─ VoodooI2CHIDDevice
+               └─ VoodooI2CPrecisionTouchpadHIDEventDriver
+```
+
+Pointer movement and tested multi-finger gestures worked. The HID report
+descriptor exposed the primary button as Report ID 4, Usage Page 9, Usage 1.
+Physical click and tap-to-click also worked after disabling macOS **Force
+Click and haptic feedback** and enabling **Tap to click**. Before those
+preferences were changed, movement and gestures worked but clicks were
+suppressed; this was not a controller polling or HID descriptor failure.
+
+The same boot retained working graphics acceleration and produced no new
+kernel panic. Long-duration input, sleep/wake, and a controller-interrupt fix
+remain outside this validation.
