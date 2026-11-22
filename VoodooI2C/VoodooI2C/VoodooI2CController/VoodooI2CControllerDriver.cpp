@@ -6,6 +6,7 @@
 //  Copyright © 2017 Alexandre Daoud. All rights reserved.
 //
 #include <libkern/OSDebug.h>
+#include <kern/clock.h>
 
 #include "VoodooI2CControllerDriver.hpp"
 #include "VoodooI2CController.hpp"
@@ -24,6 +25,8 @@ void VoodooI2CControllerDriver::free() {
 
 constexpr uint64_t KILO = 1000;
 constexpr uint64_t MICRO = 1000000;
+constexpr uint64_t I2C_TRANSFER_TIMEOUT_NS = 1000000000;
+constexpr uint32_t CONTROLLER_POLL_INTERVAL_US = 50;
 
 #define do_div(n, base)                                                        \
   ({                                                                           \
@@ -234,47 +237,52 @@ void VoodooI2CControllerDriver::handleInterrupt(OSObject* target, void* refCon, 
     /* Direct interrupt context. Do NOT block the thread by memory allocation, IOLog, IOLockLock, command_gate->runAction, ... */
     nub->disableInterrupt(0);
 
-    UInt32 status, enabled;
-
-    if (!bus_device.awake) {
-        goto exit;
+    if (serviceController()) {
+        command_gate->commandWakeup(&bus_device.command_complete);
     }
 
-    enabled = readRegister(DW_IC_ENABLE);
-    status = readRegister(DW_IC_RAW_INTR_STAT);
+    nub->enableInterrupt(0);
+}
 
-    if (!enabled || !(status &~DW_IC_INTR_ACTIVITY) || status == 0xFFFFFFFF)
-        goto exit;
+bool VoodooI2CControllerDriver::serviceController() {
+    if (!bus_device.awake)
+        return false;
 
-    status = readClearInterruptBits();
+    UInt32 enabled = readRegister(DW_IC_ENABLE);
+    UInt32 raw_status = readRegister(DW_IC_RAW_INTR_STAT);
+
+    if (!enabled || !(raw_status & ~DW_IC_INTR_ACTIVITY) || raw_status == 0xFFFFFFFF)
+        return false;
+
+    UInt32 status = controller_polling ? raw_status : readRegister(DW_IC_INTR_STAT);
+    status = readClearInterruptBits(status);
 
     if (status & DW_IC_INTR_TX_ABRT) {
         bus_device.command_error |= DW_IC_ERR_TX_ABRT;
         bus_device.status = STATUS_IDLE;
         bus_device.receive_outstanding = 0;
-
         writeRegister(0, DW_IC_INTR_MASK);
-        goto wakeup;
+    } else {
+        if (status & DW_IC_INTR_RX_FULL)
+            readFromBus();
+
+        if ((status & DW_IC_INTR_TX_EMPTY) &&
+            bus_device.message_write_index < bus_device.message_number)
+            transferMessageToBus();
     }
 
-    if (status & DW_IC_INTR_RX_FULL)
-        readFromBus();
+    bool transfer_complete =
+        ((status & (DW_IC_INTR_TX_ABRT | DW_IC_INTR_STOP_DET)) || bus_device.message_error) &&
+        bus_device.receive_outstanding == 0;
 
-    if (status & DW_IC_INTR_TX_EMPTY)
-        transferMessageToBus();
-
-wakeup:
-    if (((status & (DW_IC_INTR_TX_ABRT | DW_IC_INTR_STOP_DET)) || bus_device.message_error) && (bus_device.receive_outstanding == 0)) {
-        command_gate->commandWakeup(&bus_device.command_complete);
-    } else if (bus_device.access_intr_mask_workaround) {
+    if (!transfer_complete && !controller_polling && bus_device.access_intr_mask_workaround) {
         /* Workaround to trigger pending interrupt */
-        status = readRegister(DW_IC_INTR_MASK);
+        UInt32 interrupt_mask = readRegister(DW_IC_INTR_MASK);
         writeRegister(0, DW_IC_INTR_MASK);
-        writeRegister(status, DW_IC_INTR_MASK);
+        writeRegister(interrupt_mask, DW_IC_INTR_MASK);
     }
 
-exit:
-    nub->enableInterrupt(0);
+    return transfer_complete;
 }
 
 bool VoodooI2CControllerDriver::init(OSDictionary* properties) {
@@ -309,7 +317,7 @@ IOReturn VoodooI2CControllerDriver::initialiseBus() {
 
 IOReturn VoodooI2CControllerDriver::prepareTransferI2C(VoodooI2CControllerBusMessage* messages, int* number) {
     AbsoluteTime abstime, deadline;
-    IOReturn sleep;
+    IOReturn wait_result;
 
     if (!bus_device.awake || waitBusNotBusyI2C() != kIOReturnSuccess) {
         return kIOReturnBusy;
@@ -327,16 +335,20 @@ IOReturn VoodooI2CControllerDriver::prepareTransferI2C(VoodooI2CControllerBusMes
 
     requestTransferI2C();
 
-    /*
-     * Sleep timeout to prevent the caller from deadlock :
-     *   10ms is required, for example, when reading the HID descriptor for the first time.
-     *   Timeout is set to 100ms (10ms x 10 times)
-     */
-    nanoseconds_to_absolutetime(1000000000, &abstime);
-    clock_absolutetime_interval_to_deadline(abstime, &deadline);
-    sleep = command_gate->commandSleep(&bus_device.command_complete, deadline, THREAD_INTERRUPTIBLE);
+    if (controller_polling) {
+        wait_result = pollController();
+    } else {
+        /*
+         * Sleep timeout to prevent the caller from deadlocking. Reading the
+         * HID descriptor for the first time can take at least 10ms, so use a
+         * one-second deadline here.
+         */
+        nanoseconds_to_absolutetime(I2C_TRANSFER_TIMEOUT_NS, &abstime);
+        clock_absolutetime_interval_to_deadline(abstime, &deadline);
+        wait_result = command_gate->commandSleep(&bus_device.command_complete, deadline, THREAD_INTERRUPTIBLE);
+    }
 
-    if (sleep == THREAD_TIMED_OUT) {
+    if (wait_result == THREAD_TIMED_OUT || wait_result == kIOReturnTimeout) {
         IOLog("%s::%s Timeout waiting for bus to accept transfer request\n", getName(), bus_device.name);
         initialiseBus();
         return kIOReturnTimeout;
@@ -430,34 +442,32 @@ IOReturn VoodooI2CControllerDriver::publishNubs() {
     return kIOReturnSuccess;
 }
 
-UInt32 VoodooI2CControllerDriver::readClearInterruptBits() {
-    UInt32 stat;
-    stat = readRegister(DW_IC_INTR_STAT);
-
-    if (stat & DW_IC_INTR_RX_UNDER)
+UInt32 VoodooI2CControllerDriver::readClearInterruptBits(UInt32 status) {
+    if (status & DW_IC_INTR_RX_UNDER)
         readRegister(DW_IC_CLR_RX_UNDER);
-    if (stat & DW_IC_INTR_RX_OVER)
+    if (status & DW_IC_INTR_RX_OVER)
         readRegister(DW_IC_CLR_RX_OVER);
-    if (stat & DW_IC_INTR_TX_OVER)
+    if (status & DW_IC_INTR_TX_OVER)
         readRegister(DW_IC_CLR_TX_OVER);
-    if (stat & DW_IC_INTR_RD_REQ)
+    if (status & DW_IC_INTR_RD_REQ)
         readRegister(DW_IC_CLR_RD_REQ);
-    if (stat & DW_IC_INTR_TX_ABRT) {
+    if (status & DW_IC_INTR_TX_ABRT) {
         bus_device.abort_source = readRegister(DW_IC_TX_ABRT_SOURCE);
         readRegister(DW_IC_CLR_TX_ABRT);
     }
-    if (stat & DW_IC_INTR_RX_DONE)
+    if (status & DW_IC_INTR_RX_DONE)
         readRegister(DW_IC_CLR_RX_DONE);
-    if (stat & DW_IC_INTR_ACTIVITY)
+    if (status & DW_IC_INTR_ACTIVITY)
         readRegister(DW_IC_CLR_ACTIVITY);
-    if ((stat & DW_IC_INTR_STOP_DET) && ((bus_device.receive_outstanding == 0) || (stat & DW_IC_INTR_RX_FULL)))
+    if ((status & DW_IC_INTR_STOP_DET) &&
+        ((bus_device.receive_outstanding == 0) || (status & DW_IC_INTR_RX_FULL)))
         readRegister(DW_IC_CLR_STOP_DET);
-    if (stat & DW_IC_INTR_START_DET)
+    if (status & DW_IC_INTR_START_DET)
         readRegister(DW_IC_CLR_START_DET);
-    if (stat & DW_IC_INTR_GEN_CALL)
+    if (status & DW_IC_INTR_GEN_CALL)
         readRegister(DW_IC_CLR_GEN_CALL);
 
-    return stat;
+    return status;
 }
 
 void VoodooI2CControllerDriver::readFromBus() {
@@ -519,6 +529,32 @@ void VoodooI2CControllerDriver::releaseResources() {
     }
 }
 
+IOReturn VoodooI2CControllerDriver::pollController() {
+    AbsoluteTime interval, deadline, now;
+    UInt32 poll_count = 0;
+
+    nanoseconds_to_absolutetime(I2C_TRANSFER_TIMEOUT_NS, &interval);
+    clock_absolutetime_interval_to_deadline(interval, &deadline);
+
+    do {
+        poll_count++;
+        if (serviceController())
+            return kIOReturnSuccess;
+
+        IODelay(CONTROLLER_POLL_INTERVAL_US);
+        clock_get_uptime(&now);
+    } while (CMP_ABSOLUTETIME(&now, &deadline) < 0);
+
+    IOLog("%s::%s Timeout polling I2C controller after %u polls: "
+          "enable=0x%08x status=0x%08x raw=0x%08x abort=0x%08x txflr=%u rxflr=%u\n",
+          getName(), bus_device.name, poll_count,
+          readRegister(DW_IC_ENABLE), readRegister(DW_IC_STATUS),
+          readRegister(DW_IC_RAW_INTR_STAT), bus_device.abort_source,
+          readRegister(DW_IC_TXFLR), readRegister(DW_IC_RXFLR));
+
+    return kIOReturnTimeout;
+}
+
 void VoodooI2CControllerDriver::requestTransferI2C() {
     VoodooI2CControllerBusMessage *messages = bus_device.messages;
     UInt32 i2c_configuration, i2c_target = 0, orig;
@@ -562,7 +598,8 @@ void VoodooI2CControllerDriver::requestTransferI2C() {
     /* Dummy read to avoid the register getting stuck on Bay Trail */
     readRegister(DW_IC_ENABLE_STATUS);
 
-    toggleInterrupts(kVoodooI2CStateOn);
+    if (!controller_polling)
+        toggleInterrupts(kVoodooI2CStateOn);
 }
 
 IOReturn VoodooI2CControllerDriver::setPowerState(unsigned long whichState, IOService *whatDevice) {
@@ -584,7 +621,8 @@ IOReturn VoodooI2CControllerDriver::setPowerState(unsigned long whichState, IOSe
             initialiseBus();
             toggleInterrupts(kVoodooI2CStateOff);
             bus_device.awake = true;
-            startI2CInterrupt();
+            if (!controller_polling)
+                startI2CInterrupt();
             IOLog("%s::%s Woke up\n", getName(), bus_device.name);
         }
     }
@@ -593,6 +631,8 @@ IOReturn VoodooI2CControllerDriver::setPowerState(unsigned long whichState, IOSe
 }
 
 bool VoodooI2CControllerDriver::start(IOService* provider) {
+    IOPCIDevice *pci_device = nullptr;
+
     if (!super::start(provider))
         return false;
     i2c_bus_lock = IOLockAlloc();
@@ -647,7 +687,15 @@ bool VoodooI2CControllerDriver::start(IOService* provider) {
 
     toggleInterrupts(kVoodooI2CStateOff);
 
-    if (startI2CInterrupt() != kIOReturnSuccess) {
+    controller_polling = checkKernelArg("-vi2c-controller-polling");
+    pci_device = nub->controller->physical_device.pci_device;
+    controller_polling = controller_polling ||
+        (pci_device && pci_device->getProperty("controller-polling"));
+
+    if (controller_polling) {
+        setProperty("ControllerPolling", kOSBooleanTrue);
+        IOLog("%s::%s Controller polling mode enabled\n", getName(), bus_device.name);
+    } else if (startI2CInterrupt() != kIOReturnSuccess) {
         goto exit;
     }
 
@@ -830,7 +878,7 @@ void VoodooI2CControllerDriver::transferMessageToBus() {
         interrupt_mask = 0;
     }
 
-    writeRegister(interrupt_mask, DW_IC_INTR_MASK);
+    writeRegister(controller_polling ? 0 : interrupt_mask, DW_IC_INTR_MASK);
 }
 
 IOReturn VoodooI2CControllerDriver::waitBusNotBusyI2C() {

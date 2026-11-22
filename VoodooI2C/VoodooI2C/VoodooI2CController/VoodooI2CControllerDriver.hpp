@@ -13,6 +13,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <pexpert/pexpert.h>
 
 #include "VoodooI2CControllerConstants.hpp"
 #include "VoodooI2CControllerNub.hpp"
@@ -149,7 +150,15 @@ class EXPORT VoodooI2CControllerDriver : public IOService {
     IOCommandGate* command_gate;
     IOWorkLoop* work_loop = nullptr;
     IOLock* i2c_bus_lock = nullptr;
+    bool controller_polling = false;
     bool is_interrupt_registered = false;
+
+    /* Check if a boot argument is present. */
+
+    inline bool checkKernelArg(const char *arg) {
+        int value[16];
+        return PE_parse_boot_argn(arg, &value, sizeof(value));
+    }
 
     /* Request a 32-bit value property from this service or any parent in the
      * IOService tree.
@@ -187,6 +196,16 @@ class EXPORT VoodooI2CControllerDriver : public IOService {
     /* Prints an error message when the bus reports a transaction error */
 
     void handleAbortI2C();
+
+    /* Service pending controller events.
+     *
+     * This function contains the controller state machine shared by the
+     * hardware-interrupt and controller-polling paths.
+     *
+     * @return true when the current transfer has completed.
+     */
+
+    bool serviceController();
 
     /* Initialises the bus by writing in configuration values
      *
@@ -227,7 +246,7 @@ class EXPORT VoodooI2CControllerDriver : public IOService {
      * @return *DW_IC_INT* status code
      */
 
-    UInt32 readClearInterruptBits();
+    UInt32 readClearInterruptBits(UInt32 status);
 
     /* Reads an I2C message from the bus
      *
@@ -238,6 +257,14 @@ class EXPORT VoodooI2CControllerDriver : public IOService {
     void readFromBus();
 
     void releaseResources();
+
+    /* Poll controller status until the current transfer completes.
+     *
+     * @return *kIOReturnSuccess* when the transfer completes or
+     * *kIOReturnTimeout* when the controller does not complete in time.
+     */
+
+    IOReturn pollController();
 
     /* Requests the bus to prepare for an I2C transfer routine
      *
