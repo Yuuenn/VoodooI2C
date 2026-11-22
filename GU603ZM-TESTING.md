@@ -50,6 +50,27 @@ env DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 Expected archives are written below `build/Build/Products/Debug` and
 `build/Build/Products/Release`.
 
+### Verified build
+
+Both configurations were built successfully on 2026-11-21 with Xcode 26.6
+(`17F113`) and the macOS 26.5 SDK. The resulting core binaries are x86_64
+Mach-O kext bundles. The archives passed `unzip -t`, and both copies of the
+core kext contain the embedded VoodooGPIO, VoodooI2CServices, and VoodooInput
+plugins.
+
+SHA-256 checksums for this build:
+
+```text
+6cfca96f882f4afa19e49ca8f9d52c55794fb8cd39e2c4bc7f46e168fd18638b  Debug/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+c93f6bbe6d933f6580a7e8fa825bc94252c004e3d1554d699f7c786a60ab84c6  Debug/VoodooI2C-2.9.1-DEBUG.zip
+90f0f64ea4253766d21d58137eee6c658d89e77723ab57a3a098833e90491437  Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+2d6f63b975861ba47ca02cf242f5de088158f5e02fb8fe5ab183beaa6e066dbe  Release/VoodooI2C-2.9.1-RELEASE.zip
+```
+
+The Release core's undefined-symbol set is identical to a clean build of the
+upstream baseline (339 symbols). In particular, this branch introduces no new
+unresolved helper or ACPI parser symbols.
+
 Before any deployment, verify the Release core contains the opt-in marker and
 record its checksum:
 
