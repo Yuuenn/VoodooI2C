@@ -53,4 +53,26 @@ When forced polling is active, `VoodooI2CDeviceNub` will log the following in th
 ```text
 VoodooI2CDeviceNub::Forced polling mode, skipping GPIO interrupts
 ```
- 
+
+## Controller polling fallback
+
+Satellite polling does not replace the interrupt used by the DesignWare I2C
+controller itself. On systems where the controller interrupt cannot be
+registered, VoodooI2C normally stops before publishing its device nubs.
+
+The experimental controller polling fallback services the controller status
+registers from the transfer path instead. It is disabled by default and can be
+enabled globally with the following boot argument:
+
+```text
+-vi2c-controller-polling
+```
+
+It can also be enabled for a single PCI I2C controller by injecting an empty
+`controller-polling` device property on that controller. Per-controller
+activation is preferred when other I2C controllers have working interrupts.
+
+This fallback is intended for diagnostics. It may increase CPU use and should
+not be considered a replacement for a working controller interrupt until
+latency, sleep/wake, and sustained input have been tested on the affected
+hardware.
